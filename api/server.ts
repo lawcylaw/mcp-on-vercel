@@ -1,7 +1,185 @@
 import { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
 
+const DEFAULT_CLOUD_PC_URL =
+  "https://welcome-sustainability-trial-cards.trycloudflare.com";
+
+function getCloudPcBaseUrl(overrideUrl?: string): string {
+  const raw =
+    overrideUrl?.trim() ||
+    process.env.CLOUD_PC_BASE_URL?.trim() ||
+    DEFAULT_CLOUD_PC_URL;
+  return raw.replace(/\/+$/, "");
+}
+
+async function parseMcpResponse(res: Response): Promise<unknown> {
+  const contentType = res.headers.get("content-type") || "";
+  const text = await res.text();
+  if (contentType.includes("text/event-stream")) {
+    const dataLines = text
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim())
+      .filter(Boolean);
+    const last = dataLines[dataLines.length - 1];
+    return last ? JSON.parse(last) : { raw: text };
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { raw: text };
+  }
+}
+
+async function callRemoteMcp(
+  baseUrl: string,
+  method: string,
+  params: Record<string, unknown> = {},
+) {
+  const mcpUrl = `${baseUrl}/mcp`;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+  };
+
+  const initRes = await fetch(mcpUrl, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "vercel-mcp-bridge", version: "1.0.0" },
+      },
+    }),
+  });
+
+  if (!initRes.ok) {
+    throw new Error(`Initialize failed: HTTP ${initRes.status}`);
+  }
+
+  const sessionId = initRes.headers.get("mcp-session-id");
+  const reqHeaders = sessionId
+    ? { ...headers, "mcp-session-id": sessionId }
+    : headers;
+
+  await fetch(mcpUrl, {
+    method: "POST",
+    headers: reqHeaders,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+    }),
+  }).catch(() => {});
+
+  const rpcRes = await fetch(mcpUrl, {
+    method: "POST",
+    headers: reqHeaders,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method,
+      params,
+    }),
+  });
+
+  if (!rpcRes.ok) {
+    throw new Error(`RPC ${method} failed: HTTP ${rpcRes.status}`);
+  }
+
+  return parseMcpResponse(rpcRes);
+}
+
 const handler = createMcpHandler((server) => {
+  server.tool(
+    "cloud_pc_status",
+    "Check the Nodaroo Cloud PC health and get its noVNC, MCP, and SSE endpoints",
+    {
+      baseUrl: z
+        .string()
+        .url()
+        .optional()
+        .describe("Optional Cloud PC base URL override"),
+    },
+    async ({ baseUrl }) => {
+      const target = getCloudPcBaseUrl(baseUrl);
+      let health = "unknown";
+      try {
+        const res = await fetch(`${target}/health`);
+        health = res.ok ? await res.text() : `HTTP ${res.status}`;
+      } catch (err) {
+        health = `error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                health,
+                novncUrl: `${target}/vnc.html?autoconnect=1&resize=scale`,
+                mcpUrl: `${target}/mcp`,
+                sseUrl: `${target}/sse`,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    "cloud_pc_list_tools",
+    "List available browser automation tools on the Nodaroo Cloud PC MCP server",
+    {
+      baseUrl: z
+        .string()
+        .url()
+        .optional()
+        .describe("Optional Cloud PC base URL override"),
+    },
+    async ({ baseUrl }) => {
+      const target = getCloudPcBaseUrl(baseUrl);
+      const data = await callRemoteMcp(target, "tools/list", {});
+      return {
+        content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "cloud_pc_call_tool",
+    "Invoke a Playwright browser tool on the Nodaroo Cloud PC MCP server",
+    {
+      name: z.string().describe("Tool name from cloud_pc_list_tools"),
+      argumentsJson: z
+        .string()
+        .default("{}")
+        .describe("JSON-encoded arguments object for the tool"),
+      baseUrl: z
+        .string()
+        .url()
+        .optional()
+        .describe("Optional Cloud PC base URL override"),
+    },
+    async ({ name, argumentsJson, baseUrl }) => {
+      const target = getCloudPcBaseUrl(baseUrl);
+      const args = JSON.parse(argumentsJson || "{}");
+      const data = await callRemoteMcp(target, "tools/call", {
+        name,
+        arguments: args,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+      };
+    },
+  );
+
   server.tool(
     "roll_dice",
     "Rolls an N-sided die",
@@ -13,6 +191,7 @@ const handler = createMcpHandler((server) => {
       };
     },
   );
+
   server.tool(
     "get_weather",
     "Get the current weather at a location",
