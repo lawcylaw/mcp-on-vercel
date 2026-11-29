@@ -35,6 +35,7 @@ async function callRemoteMcp(
   baseUrl: string,
   method: string,
   params: Record<string, unknown> = {},
+  timeoutMs = 45000,
 ) {
   const mcpUrl = `${baseUrl}/mcp`;
   const headers: Record<string, string> = {
@@ -45,6 +46,7 @@ async function callRemoteMcp(
   const initRes = await fetch(mcpUrl, {
     method: "POST",
     headers,
+    signal: AbortSignal.timeout(15000),
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: 1,
@@ -69,6 +71,7 @@ async function callRemoteMcp(
   await fetch(mcpUrl, {
     method: "POST",
     headers: reqHeaders,
+    signal: AbortSignal.timeout(10000),
     body: JSON.stringify({
       jsonrpc: "2.0",
       method: "notifications/initialized",
@@ -78,6 +81,7 @@ async function callRemoteMcp(
   const rpcRes = await fetch(mcpUrl, {
     method: "POST",
     headers: reqHeaders,
+    signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: 2,
@@ -91,6 +95,17 @@ async function callRemoteMcp(
   }
 
   return parseMcpResponse(rpcRes);
+}
+
+function isProfileLockError(payload: unknown): boolean {
+  const str = JSON.stringify(payload || "").toLowerCase();
+  return (
+    str.includes("already in use") ||
+    str.includes("singletonlock") ||
+    str.includes("browser_close") ||
+    str.includes("browser has been closed") ||
+    str.includes("target page, context or browser has been closed")
+  );
 }
 
 const handler = createMcpHandler((server) => {
@@ -108,7 +123,9 @@ const handler = createMcpHandler((server) => {
       const target = getCloudPcBaseUrl(baseUrl);
       let health = "unknown";
       try {
-        const res = await fetch(`${target}/health`);
+        const res = await fetch(`${target}/health`, {
+          signal: AbortSignal.timeout(10000),
+        });
         health = res.ok ? await res.text() : `HTTP ${res.status}`;
       } catch (err) {
         health = `error: ${err instanceof Error ? err.message : String(err)}`;
@@ -154,7 +171,7 @@ const handler = createMcpHandler((server) => {
 
   server.tool(
     "cloud_pc_call_tool",
-    "Invoke a Playwright browser tool on the Nodaroo Cloud PC MCP server",
+    "Invoke a Playwright browser tool on the Nodaroo Cloud PC MCP server (auto-recovers profile lock on timeout/error)",
     {
       name: z.string().describe("Tool name from cloud_pc_list_tools"),
       argumentsJson: z
@@ -170,13 +187,41 @@ const handler = createMcpHandler((server) => {
     async ({ name, argumentsJson, baseUrl }) => {
       const target = getCloudPcBaseUrl(baseUrl);
       const args = JSON.parse(argumentsJson || "{}");
-      const data = await callRemoteMcp(target, "tools/call", {
-        name,
-        arguments: args,
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
-      };
+
+      try {
+        let data = await callRemoteMcp(target, "tools/call", {
+          name,
+          arguments: args,
+        });
+
+        if (name !== "browser_close" && isProfileLockError(data)) {
+          await callRemoteMcp(
+            target,
+            "tools/call",
+            { name: "browser_close", arguments: {} },
+            10000,
+          ).catch(() => {});
+          await new Promise((r) => setTimeout(r, 800));
+          data = await callRemoteMcp(target, "tools/call", {
+            name,
+            arguments: args,
+          });
+        }
+
+        return {
+          content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+        };
+      } catch (err) {
+        if (name !== "browser_close") {
+          await callRemoteMcp(
+            target,
+            "tools/call",
+            { name: "browser_close", arguments: {} },
+            8000,
+          ).catch(() => {});
+        }
+        throw err;
+      }
     },
   );
 
