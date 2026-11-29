@@ -2,7 +2,9 @@ import { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
 
 const DEFAULT_CLOUD_PC_URL =
-  "https://welcome-sustainability-trial-cards.trycloudflare.com";
+  "https://retreat-pediatric-trips-python.trycloudflare.com";
+
+const sessionCache = new Map<string, string>();
 
 function getCloudPcBaseUrl(overrideUrl?: string): string {
   const raw =
@@ -31,12 +33,7 @@ async function parseMcpResponse(res: Response): Promise<unknown> {
   }
 }
 
-async function callRemoteMcp(
-  baseUrl: string,
-  method: string,
-  params: Record<string, unknown> = {},
-  timeoutMs = 45000,
-) {
+async function initSession(baseUrl: string): Promise<string | null> {
   const mcpUrl = `${baseUrl}/mcp`;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -78,17 +75,84 @@ async function callRemoteMcp(
     }),
   }).catch(() => {});
 
-  const rpcRes = await fetch(mcpUrl, {
+  if (sessionId) {
+    sessionCache.set(baseUrl, sessionId);
+  }
+  return sessionId;
+}
+
+async function closeRemoteSession(baseUrl: string): Promise<void> {
+  const mcpUrl = `${baseUrl}/mcp`;
+  const sessionId = sessionCache.get(baseUrl);
+  sessionCache.delete(baseUrl);
+  if (!sessionId) return;
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+    "mcp-session-id": sessionId,
+  };
+
+  await fetch(mcpUrl, {
     method: "POST",
-    headers: reqHeaders,
-    signal: AbortSignal.timeout(timeoutMs),
+    headers,
+    signal: AbortSignal.timeout(8000),
     body: JSON.stringify({
       jsonrpc: "2.0",
-      id: 2,
-      method,
-      params,
+      id: 99,
+      method: "tools/call",
+      params: { name: "browser_close", arguments: {} },
     }),
-  });
+  }).catch(() => {});
+
+  await fetch(mcpUrl, {
+    method: "DELETE",
+    headers: { "mcp-session-id": sessionId },
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => {});
+}
+
+async function callRemoteMcp(
+  baseUrl: string,
+  method: string,
+  params: Record<string, unknown> = {},
+  timeoutMs = 45000,
+) {
+  const mcpUrl = `${baseUrl}/mcp`;
+  const baseHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+  };
+
+  let sessionId: string | null = sessionCache.get(baseUrl) ?? null;
+  if (!sessionId) {
+    sessionId = await initSession(baseUrl);
+  }
+
+  const sendRpc = async (sid: string | null) => {
+    const reqHeaders = sid
+      ? { ...baseHeaders, "mcp-session-id": sid }
+      : baseHeaders;
+    return fetch(mcpUrl, {
+      method: "POST",
+      headers: reqHeaders,
+      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method,
+        params,
+      }),
+    });
+  };
+
+  let rpcRes = await sendRpc(sessionId);
+
+  if (rpcRes.status === 404 || rpcRes.status === 400) {
+    sessionCache.delete(baseUrl);
+    sessionId = await initSession(baseUrl);
+    rpcRes = await sendRpc(sessionId);
+  }
 
   if (!rpcRes.ok) {
     throw new Error(`RPC ${method} failed: HTTP ${rpcRes.status}`);
@@ -171,7 +235,7 @@ const handler = createMcpHandler((server) => {
 
   server.tool(
     "cloud_pc_call_tool",
-    "Invoke a Playwright browser tool on the Nodaroo Cloud PC MCP server (auto-recovers profile lock on timeout/error)",
+    "Invoke a Playwright browser tool on the Nodaroo Cloud PC MCP server (reuses session and auto-recovers profile lock)",
     {
       name: z.string().describe("Tool name from cloud_pc_list_tools"),
       argumentsJson: z
@@ -188,19 +252,29 @@ const handler = createMcpHandler((server) => {
       const target = getCloudPcBaseUrl(baseUrl);
       const args = JSON.parse(argumentsJson || "{}");
 
+      if (name === "browser_close") {
+        await closeRemoteSession(target);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                closed: true,
+                message: "Closed active Cloud PC browser session.",
+              }),
+            },
+          ],
+        };
+      }
+
       try {
         let data = await callRemoteMcp(target, "tools/call", {
           name,
           arguments: args,
         });
 
-        if (name !== "browser_close" && isProfileLockError(data)) {
-          await callRemoteMcp(
-            target,
-            "tools/call",
-            { name: "browser_close", arguments: {} },
-            10000,
-          ).catch(() => {});
+        if (isProfileLockError(data)) {
+          await closeRemoteSession(target);
           await new Promise((r) => setTimeout(r, 800));
           data = await callRemoteMcp(target, "tools/call", {
             name,
@@ -212,14 +286,7 @@ const handler = createMcpHandler((server) => {
           content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
         };
       } catch (err) {
-        if (name !== "browser_close") {
-          await callRemoteMcp(
-            target,
-            "tools/call",
-            { name: "browser_close", arguments: {} },
-            8000,
-          ).catch(() => {});
-        }
+        await closeRemoteSession(target);
         throw err;
       }
     },
