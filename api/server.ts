@@ -2,7 +2,7 @@ import { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
 
 const DEFAULT_CLOUD_PC_URL =
-  "https://retreat-pediatric-trips-python.trycloudflare.com";
+  "https://authentication-selections-allows-awareness.trycloudflare.com";
 
 const sessionCache = new Map<string, string>();
 
@@ -175,7 +175,7 @@ function isProfileLockError(payload: unknown): boolean {
 const handler = createMcpHandler((server) => {
   server.tool(
     "cloud_pc_status",
-    "Check the Nodaroo Cloud PC health and get its noVNC, MCP, and SSE endpoints",
+    "Check the Nodaroo Cloud PC health and get its noVNC, upload, MCP, and SSE endpoints",
     {
       baseUrl: z
         .string()
@@ -202,6 +202,7 @@ const handler = createMcpHandler((server) => {
               {
                 health,
                 novncUrl: `${target}/vnc.html?autoconnect=1&resize=scale`,
+                uploadUrl: `${target}/upload`,
                 mcpUrl: `${target}/mcp`,
                 sseUrl: `${target}/sse`,
               },
@@ -210,6 +211,72 @@ const handler = createMcpHandler((server) => {
             ),
           },
         ],
+      };
+    },
+  );
+
+  server.tool(
+    "cloud_pc_upload_file",
+    "Upload an image or file (via URL or base64) to the Nodaroo Cloud PC (/home/container/tmp/uploads) so browser_file_upload can use it",
+    {
+      filename: z.string().describe("Target filename, e.g. photo.png"),
+      url: z
+        .string()
+        .url()
+        .optional()
+        .describe("Public URL of the image/file to download onto the Cloud PC"),
+      base64: z
+        .string()
+        .optional()
+        .describe("Base64-encoded file content (or data URI)"),
+      baseUrl: z
+        .string()
+        .url()
+        .optional()
+        .describe("Optional Cloud PC base URL override"),
+    },
+    async ({ filename, url, base64, baseUrl }) => {
+      const target = getCloudPcBaseUrl(baseUrl);
+      if (!url && !base64) {
+        throw new Error("Provide either url or base64");
+      }
+      const res = await fetch(`${target}/upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(30000),
+        body: JSON.stringify({ filename, url, base64 }),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        throw new Error(`Upload failed: HTTP ${res.status} ${text}`);
+      }
+      return {
+        content: [{ type: "text", text }],
+      };
+    },
+  );
+
+  server.tool(
+    "cloud_pc_list_uploads",
+    "List files currently stored in /home/container/tmp/uploads on the Nodaroo Cloud PC",
+    {
+      baseUrl: z
+        .string()
+        .url()
+        .optional()
+        .describe("Optional Cloud PC base URL override"),
+    },
+    async ({ baseUrl }) => {
+      const target = getCloudPcBaseUrl(baseUrl);
+      const res = await fetch(`${target}/uploads`, {
+        signal: AbortSignal.timeout(10000),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        throw new Error(`List uploads failed: HTTP ${res.status} ${text}`);
+      }
+      return {
+        content: [{ type: "text", text }],
       };
     },
   );
